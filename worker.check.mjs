@@ -12,13 +12,13 @@ globalThis.fetch = async (url, init) => {
   if (method === "getWebhookInfo") result = { url: "" };
   return new Response(JSON.stringify({ ok: true, result }));
 };
-const call = async (msg, auth = "Bearer tok") => { const r = await w.fetch(new Request("https://x/mcp", { method: "POST", headers: { authorization: auth }, body: JSON.stringify(msg) }), env); return [r.status, r.status === 202 ? null : await r.json()]; };
+const call = async (msg, auth = "Bearer tok", agent = "") => { const r = await w.fetch(new Request("https://x/mcp" + (agent ? "?agent=" + agent : ""), { method: "POST", headers: { authorization: auth }, body: JSON.stringify(msg) }), env); return [r.status, r.status === 202 ? null : await r.json()]; };
 const assert = (c, m) => { if (!c) { console.error("FAIL", m); process.exit(1); } };
 assert((await call({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }, "Bearer no"))[0] === 401, "auth");
 assert((await call({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }))[1].result.serverInfo.name === "devspace-claw-cf", "init");
 assert((await call({ jsonrpc: "2.0", method: "notifications/initialized" }))[0] === 202, "notif");
-assert((await call({ jsonrpc: "2.0", id: 2, method: "tools/list" }))[1].result.tools.length === 6, "list");
-const tc = async (name, args) => (await call({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: args } }))[1].result;
+assert((await call({ jsonrpc: "2.0", id: 2, method: "tools/list" }))[1].result.tools.length === 8, "list");
+const tc = async (name, args, agent = "") => (await call({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: args } }, "Bearer tok", agent))[1].result;
 let r = await tc("telegram_read", {}); assert(r.content[0].text.includes("msg 9): hi") && !r.content[0].text.includes("spam"), "read: " + r.content[0].text);
 assert(sent.some((s) => s.chat_id === 7 && s.text.includes("user id is 7")), "stranger told");
 assert((await tc("telegram_read", {})).content[0].text === "No new Telegram messages.", "offset");
@@ -30,4 +30,14 @@ r = await tc("memory_read", {}); assert(r.content[0].text.startsWith("[" + id + 
 assert((await tc("memory_read", { query: "dark" })).content[0].text.includes("likes dark"), "query");
 r = await tc("memory_save", { id, text: "likes dark themes a lot" }); assert(r.content[0].text.startsWith("Updated"), "update");
 assert((await tc("status", {})).content[0].text.includes("@bot"), "status");
+// several agents: claw (first) is main, helper is a sub-agent
+const init = (await call({ jsonrpc: "2.0", id: 9, method: "initialize", params: {} }, "Bearer tok", "helper"))[1].result.instructions;
+assert(init.includes("a sub-agent"), "sub instructions");
+r = await tc("telegram_send", { text: "hi" }, "helper"); assert(r.isError && r.content[0].text.includes('to: "main"'), "sub can't send");
+assert((await tc("agent_send", { to: "helper", text: "make tests" })).content[0].text === "Sent to helper.", "main->sub");
+assert((await tc("telegram_read", {}, "helper")).content[0].text.includes("agent claw: make tests"), "sub inbox");
+assert((await tc("agent_send", { to: "nobody", text: "x" }, "helper")).isError, "sub only to main");
+assert((await tc("agent_send", { to: "main", text: "done" }, "helper")).content[0].text === "Sent to claw.", "sub->main");
+assert((await tc("telegram_read", {})).content[0].text.includes("agent helper: done"), "main gets report");
+assert((await tc("agents_list", {}, "helper")).content[0].text.startsWith("You are helper (sub-agent)"), "list");
 console.log("all ok");

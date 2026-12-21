@@ -3,7 +3,8 @@
 The Cloudflare Worker edition of devspace-claw: the Telegram bridge and long-term memory as an MCP server, in one file (`worker.js`, no build step). It's the spare for [devspace-claw-vercel](https://github.com/overwrite249-art/devspace-claw-vercel) when Vercel is down or out of quota. The third edition, [devspace-claw](https://github.com/overwrite249-art/devspace-claw), is the Go one for your own PC; the three are kept in sync.
 
 - MCP (streamable HTTP, JSON responses) at `https://devspace-claw-cf.<your-subdomain>.workers.dev/mcp`, with `Authorization: Bearer <MCP_AUTH_TOKEN>` (or `?key=`).
-- Tools: `telegram_read` (`wait` up to 50 s, `recent: N` replays), `telegram_send` (`reply_to`, long texts split), `telegram_react`, `memory_read` (`query` / `tag` / `limit`, pinned first), `memory_save` (`id` updates), `status`.
+- Tools: `telegram_read` (`wait` up to 50 s, `recent: N` replays), `telegram_send` (`reply_to`, long texts split), `telegram_react`, `memory_read` (`query` / `tag` / `limit`, pinned first), `memory_save` (`id` updates), `agent_send`, `agents_list`, `status`.
+- Several agents: each names itself with `?agent=<name>` in its MCP URL (default `claw`); the first is the main agent. Only the main agent reads Telegram and talks to the user and to the sub-agents (`agent_send`, `to`: a name or `all`); sub-agents get tasks in `telegram_read` and report back with `agent_send` to `main`, and are told to stay connected. In Telegram: `/agents`, `/main <name>`, `/forget <name>`.
 - Strangers get "Not for you" with their user id; only `TELEGRAM_ALLOWED_USERS` reach the agent.
 - No sandbox: files the user sends are reported with their `file_id` only. A real computer here needs Workers Paid and Cloudflare Sandbox.
 - One bot has one reader: while an agent reads Telegram through this Worker, the Vercel bridge doesn't see those messages, and the other way round. Use one at a time.
