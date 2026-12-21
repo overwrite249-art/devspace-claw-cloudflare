@@ -11,3 +11,11 @@ binding = "KV"
 id = "<your KV namespace id>"
 
 # Secrets (wrangler secret put): TELEGRAM_BOT_TOKEN, MCP_AUTH_TOKEN
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "AgentHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AgentHub"]

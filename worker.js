@@ -3,6 +3,7 @@
 // served as MCP (streamable HTTP, JSON responses) at /mcp. No sandbox here (that needs Workers Paid).
 //
 // Bindings: KV (namespace "devspace-claw-cf"): memory, the getUpdates offset, recent messages.
+// HUB: Durable Object AgentHub (the team of agents and their inboxes), also served at POST /agents.
 // Secrets: TELEGRAM_BOT_TOKEN, MCP_AUTH_TOKEN. Var: TELEGRAM_ALLOWED_USERS (comma-separated ids).
 // One bot can have one reader: while this mirror reads Telegram, the Vercel bridge doesn't get those messages.
 //
@@ -52,25 +53,54 @@ export function agentName(req) {
   const raw = new URL(req.url).searchParams.get("agent") || req.headers.get("x-agent") || "";
   return raw.trim().replace(/^@/, "").replace(/[^\p{L}\p{N}_-]+/gu, "").slice(0, 32) || DEFAULT_AGENT;
 }
-async function registry(env) { return kvJson(env, "agents", { main: null, agents: {} }); }
-async function touch(env, name) {
-  const r = await registry(env);
-  const known = Object.keys(r.agents).find((k) => same(k, name)) || name;
-  const last = r.agents[known] && r.agents[known].seen;
-  r.agents[known] = { seen: new Date().toISOString() };
-  let changed = !last || Date.now() - Date.parse(last) > 30000;
-  if (!r.main) { r.main = known; changed = true; }
-  if (changed) await env.KV.put("agents", JSON.stringify(r));
-  return r;
+// The team lives in one Durable Object (strongly consistent), shared with the Vercel edition
+// through POST /agents (same bearer token), so agents on both servers see each other.
+async function hubCall(env, body) {
+  const stub = env.HUB.get(env.HUB.idFromName("team"));
+  const r = await stub.fetch("https://hub/op", { method: "POST", body: JSON.stringify(body) });
+  return r.json();
 }
+async function registry(env) { return hubCall(env, { op: "registry" }); }
+async function touch(env, name) { return hubCall(env, { op: "touch", name }); }
 async function isMain(env, name) { const r = await registry(env); return !r.main || same(r.main, name); }
-const inboxKey = (n) => "inbox:" + n.toLowerCase();
-async function deliver(env, to, m) { const l = await kvJson(env, inboxKey(to), []); l.push(m); await env.KV.put(inboxKey(to), JSON.stringify(l.slice(-200))); }
-async function drain(env, name) { const l = await kvJson(env, inboxKey(name), []); if (l.length) await env.KV.put(inboxKey(name), "[]"); return l; }
+async function deliver(env, to, m) { await hubCall(env, { op: "deliver", to, m }); }
+async function drain(env, name) { return hubCall(env, { op: "drain", name }); }
+async function setMain(env, name) { return (await hubCall(env, { op: "setMain", name })).found; }
+async function forgetAgent(env, name) { return (await hubCall(env, { op: "forget", name })).found; }
 async function describeAgents(env) {
   const r = await registry(env); const names = Object.keys(r.agents);
   if (!names.length) return "No agents have connected yet.";
   return "Agents (⭐ = main, talks to you and to the others):\n" + names.map((n) => (r.main && same(r.main, n) ? "⭐ " : "• ") + n + ": " + (Date.now() - Date.parse(r.agents[n].seen) < 600000 ? "online" : "offline") + ", last seen " + r.agents[n].seen.slice(0, 16).replace("T", " ") + " UTC").join("\n") + "\n\n/main <name> picks the main agent.";
+}
+
+export class AgentHub {
+  constructor(state) { this.storage = state.storage; }
+  async reg() { return (await this.storage.get("registry")) || { main: null, agents: {} }; }
+  async fetch(req) {
+    const b = await req.json();
+    const r = await this.reg();
+    const find = (n) => Object.keys(r.agents).find((k) => same(k, n));
+    const key = (n) => "inbox:" + String(n).toLowerCase();
+    switch (b.op) {
+      case "registry": return Response.json(r);
+      case "touch": {
+        const known = find(b.name) || b.name;
+        r.agents[known] = { seen: new Date().toISOString() };
+        if (!r.main) r.main = known;
+        await this.storage.put("registry", r);
+        return Response.json(r);
+      }
+      case "setMain": { const f = find(b.name); if (f) { r.main = f; await this.storage.put("registry", r); } return Response.json({ found: f || null }); }
+      case "forget": {
+        const f = find(b.name);
+        if (f) { delete r.agents[f]; if (r.main && same(r.main, f)) r.main = Object.keys(r.agents)[0] || null; await this.storage.put("registry", r); await this.storage.delete(key(f)); }
+        return Response.json({ found: f || null });
+      }
+      case "deliver": { const l = (await this.storage.get(key(b.to))) || []; l.push(b.m); await this.storage.put(key(b.to), l.slice(-200)); return Response.json({ ok: true }); }
+      case "drain": { const l = (await this.storage.get(key(b.name))) || []; if (l.length) await this.storage.put(key(b.name), []); return Response.json(l); }
+    }
+    return Response.json({ error: "unknown op " + b.op }, { status: 400 });
+  }
 }
 const fmtAgent = (l) => l.map((m) => "[" + m.at + "] agent " + m.from + ": " + m.text).join("\n");
 const subOnly = (a) => "You are a sub-agent (" + a + "): only the main agent talks to the user. Send your result to it with agent_send (to: \"main\").";
@@ -84,14 +114,13 @@ async function command(env, msg, body) {
     case "agents": await say(await describeAgents(env)); return true;
     case "main": {
       if (!arg) { await say(await describeAgents(env)); return true; }
-      const r = await registry(env); const found = Object.keys(r.agents).find((k) => same(k, arg));
-      if (found) { r.main = found; await env.KV.put("agents", JSON.stringify(r)); await deliver(env, found, { from: "user", text: "[You are the main agent now: the user's Telegram messages come to you.]", at: new Date().toISOString() }); }
+      const found = await setMain(env, arg);
+      if (found) await deliver(env, found, { from: "user", text: "[You are the main agent now: the user's Telegram messages come to you.]", at: new Date().toISOString() });
       await say(found ? "The main agent is now " + found + ": your messages go to it." : "No agent called " + arg + ". /agents shows who has connected.");
       return true;
     }
     case "forget": {
-      const r = await registry(env); const found = Object.keys(r.agents).find((k) => same(k, arg));
-      if (found) { delete r.agents[found]; if (r.main && same(r.main, found)) r.main = Object.keys(r.agents)[0] || null; await env.KV.put("agents", JSON.stringify(r)); }
+      const found = await forgetAgent(env, arg);
       await say(found ? "Forgot " + found + "." : "Usage: /forget <name> (see /agents).");
       return true;
     }
@@ -290,6 +319,11 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (url.pathname === "/" && req.method === "GET") return new Response("devspace-claw-cf: MCP mirror at /mcp\n", { headers: { "content-type": "text/plain" } });
+    if (url.pathname === "/agents" && req.method === "POST") {
+      // The team, for the Vercel edition: {op: registry|touch|setMain|forget|deliver|drain, ...}.
+      if (!authorized(req, env)) return Response.json({ error: "unauthorized" }, { status: 401 });
+      return Response.json(await hubCall(env, await req.json()));
+    }
     if (url.pathname !== "/mcp") return new Response("Not found", { status: 404 });
     if (!authorized(req, env)) return Response.json({ error: "unauthorized" }, { status: 401 });
     if (req.method === "GET") return new Response("Use POST (JSON-RPC).", { status: 405 });

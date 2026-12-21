@@ -1,7 +1,10 @@
-import w from "./worker.js";
+import w, { AgentHub } from "./worker.js";
 const store = new Map();
 const KV = { async get(k, t) { const v = store.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { store.set(k, v); } };
-const env = { KV, TELEGRAM_BOT_TOKEN: "x", MCP_AUTH_TOKEN: "tok", TELEGRAM_ALLOWED_USERS: "42" };
+const hs = new Map();
+const hub = new AgentHub({ storage: { async get(k) { return hs.get(k); }, async put(k, v) { hs.set(k, structuredClone(v)); }, async delete(k) { hs.delete(k); } } });
+const HUB = { idFromName: () => "team", get: () => ({ fetch: (u, init) => hub.fetch(new Request(u, init)) }) };
+const env = { KV, HUB, TELEGRAM_BOT_TOKEN: "x", MCP_AUTH_TOKEN: "tok", TELEGRAM_ALLOWED_USERS: "42" };
 const sent = [];
 globalThis.fetch = async (url, init) => {
   const method = url.split("/").pop(); const body = JSON.parse(init.body);
@@ -40,4 +43,13 @@ assert((await tc("agent_send", { to: "nobody", text: "x" }, "helper")).isError, 
 assert((await tc("agent_send", { to: "main", text: "done" }, "helper")).content[0].text === "Sent to claw.", "sub->main");
 assert((await tc("telegram_read", {})).content[0].text.includes("agent helper: done"), "main gets report");
 assert((await tc("agents_list", {}, "helper")).content[0].text.startsWith("You are helper (sub-agent)"), "list");
+// the team over REST, as the Vercel edition uses it
+const rest = async (body, auth = "Bearer tok") => { const r = await w.fetch(new Request("https://x/agents", { method: "POST", headers: { authorization: auth }, body: JSON.stringify(body) }), env); return [r.status, await r.json()]; };
+assert((await rest({ op: "registry" }, "Bearer no"))[0] === 401, "rest auth");
+assert((await rest({ op: "registry" }))[1].main === "claw", "rest registry");
+await rest({ op: "touch", name: "vercelbot" });
+await rest({ op: "deliver", to: "vercelbot", m: { from: "claw", text: "hey", at: "now" } });
+assert((await rest({ op: "drain", name: "vercelbot" }))[1][0].text === "hey", "rest drain");
+assert((await rest({ op: "setMain", name: "VERCELBOT" }))[1].found === "vercelbot", "rest setMain");
+assert(!(await tc("telegram_send", { text: "x" })).content[0].text.startsWith("Sent"), "claw is a sub now");
 console.log("all ok");
