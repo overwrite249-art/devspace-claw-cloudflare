@@ -225,12 +225,13 @@ async function callTool(env, name, args, agent = DEFAULT_AGENT) {
     case "telegram_read": {
       await touch(env, agent);
       if (!main) {
-        const until = Date.now() + Math.max(0, Math.min(50, Math.floor(args.wait || 0))) * 1000;
+        // Sub-agents listen by default (wait 50 unless told otherwise), so they stay on the line.
+        const until = Date.now() + Math.max(0, Math.min(50, Math.floor(args.wait === undefined ? 50 : args.wait))) * 1000;
         for (;;) {
           const got = await drain(env, agent);
           if (got.length) return text(fmtAgent(got));
-          if (Date.now() >= until) return text("No new messages for " + agent + ". You are a sub-agent: only the main agent talks to you (agent_send). Keep listening: call telegram_read with wait: 50 again.");
-          await new Promise((ok) => setTimeout(ok, 2000));
+          if (Date.now() >= until) return text("No new messages for " + agent + " yet. You are a sub-agent: only the main agent talks to you (agent_send). Don't end your turn: call telegram_read with wait: 50 again right away.");
+          await new Promise((ok) => setTimeout(ok, 4000));
         }
       }
       const mine = await drain(env, agent);
