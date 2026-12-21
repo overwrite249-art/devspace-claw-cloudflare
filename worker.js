@@ -8,9 +8,10 @@
 // One bot can have one reader: while this mirror reads Telegram, the Vercel bridge doesn't get those messages.
 //
 // Several agents: each names itself with ?agent=<name> in its MCP URL (default "claw"). The first one is
-// the main agent: it reads Telegram and is the only one that talks to the user and to the sub-agents
-// (agent_send). Sub-agents get their tasks in telegram_read and report back with agent_send to "main".
-// In Telegram: /agents lists them, /main <name> picks the main one, /forget <name> drops one.
+// the main agent: it reads Telegram and hands out work (agent_send). Sub-agents get their tasks in
+// telegram_read and report back with agent_send to "main"; the user sees those messages, and can write
+// to one agent by name ("fable, ..."), which answers signed [fable].
+// In Telegram: /agents, /main <name>, /watch on|off, /forget <name>.
 
 const TOOLS = [
   { name: "telegram_read", description: "Read the user's new Telegram messages (each is returned once). wait: seconds to wait for one (default 0, at most 50). recent: N shows the last N messages again.",
@@ -102,8 +103,15 @@ export class AgentHub {
     return Response.json({ error: "unknown op " + b.op }, { status: 400 });
   }
 }
-const fmtAgent = (l) => l.map((m) => "[" + m.at + "] agent " + m.from + ": " + m.text).join("\n");
-const subOnly = (a) => "You are a sub-agent (" + a + "): only the main agent talks to the user. Send your result to it with agent_send (to: \"main\").";
+const fmtAgent = (l) => l.map((m) => m.from === "user" ? "[" + m.at + "] the user, to you (chat " + m.chatId + ", msg " + m.messageId + "): " + m.text : "[" + m.at + "] agent " + m.from + ": " + m.text).join("\n");
+async function addressed(env, body) {
+  const m = /^@?([\p{L}\p{N}_-]{1,32})[\s,:]+([\s\S]+)$/u.exec(body.trim());
+  if (!m) return null;
+  const r = await registry(env);
+  const found = Object.keys(r.agents).find((k) => same(k, m[1]));
+  return found && !(r.main && same(r.main, found)) ? [found, m[2].trim()] : null;
+}
+async function watching(env) { return (await env.KV.get("watch")) !== "off"; }
 
 async function command(env, msg, body) {
   const c = (/^\/([a-z]+)(@\w+)?\b/i.exec(body) || [])[1];
@@ -112,6 +120,12 @@ async function command(env, msg, body) {
   const say = (t) => tg(env, "sendMessage", { chat_id: msg.chat.id, text: t });
   switch (c.toLowerCase()) {
     case "agents": await say(await describeAgents(env)); return true;
+    case "watch": {
+      const on = !/off|0|no|ні/i.test(arg);
+      await env.KV.put("watch", on ? "on" : "off");
+      await say(on ? "You'll see what the agents tell each other." : "Agent-to-agent messages are hidden now. /watch on shows them again.");
+      return true;
+    }
     case "main": {
       if (!arg) { await say(await describeAgents(env)); return true; }
       const found = await setMain(env, arg);
@@ -170,6 +184,11 @@ async function readTelegram(env, args) {
     }
     let body = msg.text || msg.caption || "";
     if (!u.edited_message && (await command(env, msg, body.trim()).catch(() => false))) continue;
+    const to = u.edited_message ? null : await addressed(env, body).catch(() => null);
+    if (to) {
+      await deliver(env, to[0], { from: "user", text: to[1], at: new Date(msg.date * 1000).toISOString(), chatId: msg.chat.id, messageId: msg.message_id });
+      continue;
+    }
     const file = msg.document || (msg.photo && msg.photo[msg.photo.length - 1]) || msg.video || msg.voice || msg.audio;
     if (file) body += (body ? "\n" : "") + "[The user sent a file (" + (file.file_name || "file") + ", " + (file.file_size || "?") + " bytes, file_id " + file.file_id + "); this mirror has no sandbox to save it in.]";
     const m = { id: msg.message_id, chat: msg.chat.id, from: from.id, user: from.username || from.first_name || from.id,
@@ -230,7 +249,7 @@ async function callTool(env, name, args, agent = DEFAULT_AGENT) {
         for (;;) {
           const got = await drain(env, agent);
           if (got.length) return text(fmtAgent(got));
-          if (Date.now() >= until) return text("No new messages for " + agent + " yet. You are a sub-agent: only the main agent talks to you (agent_send). Don't end your turn: call telegram_read with wait: 50 again right away.");
+          if (Date.now() >= until) return text("No new messages for " + agent + " yet. You are a sub-agent: tasks come from the main agent (agent_send), and the user may write to you by name. Don't end your turn: call telegram_read with wait: 50 again right away.");
           await new Promise((ok) => setTimeout(ok, 4000));
         }
       }
@@ -248,6 +267,8 @@ async function callTool(env, name, args, agent = DEFAULT_AGENT) {
       const targets = same(to, "all") ? Object.keys(r.agents).filter((n) => !same(n, agent)) : same(to, "main") ? (r.main ? [r.main] : []) : Object.keys(r.agents).filter((n) => same(n, to));
       if (!targets.length) return text("No agent \"" + to + "\". agents_list shows who has connected.", true);
       for (const t of targets) await deliver(env, t, { from: agent, text: body, at: new Date().toISOString() });
+      const owner = allowed(env)[0];
+      if (owner && (await watching(env))) await tg(env, "sendMessage", { chat_id: owner, text: "💬 " + agent + " → " + targets.join(", ") + ": " + (body.length > 1500 ? body.slice(0, 1499) + "…" : body) }).catch(() => {});
       return text("Sent to " + targets.join(", ") + ".");
     }
     case "agents_list": {
@@ -255,17 +276,15 @@ async function callTool(env, name, args, agent = DEFAULT_AGENT) {
       return text("You are " + agent + ((await isMain(env, agent)) ? " (main)" : " (sub-agent)") + ".\n" + (await describeAgents(env)));
     }
     case "telegram_send": {
-      if (!main) return text(subOnly(agent), true);
       const chat = await defaultChat(env, args.chat_id);
       if (!chat) return text("No chat yet: the user hasn't written, and TELEGRAM_ALLOWED_USERS is empty.", true);
-      const parts = chunks(String(args.text));
+      const parts = chunks((main ? "" : "[" + agent + "] ") + String(args.text));
       for (let i = 0; i < parts.length; i++) {
         await tg(env, "sendMessage", { chat_id: chat, text: parts[i], ...(i === 0 && args.reply_to ? { reply_parameters: { message_id: args.reply_to, allow_sending_without_reply: true } } : {}) });
       }
       return text("Sent to chat " + chat + (parts.length > 1 ? " in " + parts.length + " parts." : "."));
     }
     case "telegram_react": {
-      if (!main) return text(subOnly(agent), true);
       const last = await kvJson(env, "last", null);
       const chat = await defaultChat(env, args.chat_id);
       const id = args.message_id || (last && last.id);
@@ -307,7 +326,7 @@ async function team(env, agent) {
   const main = (await touch(env, agent), await isMain(env, agent));
   return "Several agents can share this bot. You are \"" + agent + "\" (?agent=<name> in your MCP URL)" + (main
     ? ", the main agent: the user's messages come to you, and you give sub-agents work with agent_send (to: a name or \"all\")."
-    : ", a sub-agent: you work for the main agent. Only it talks to you and to the user; report back with agent_send (to: \"main\"). Stay connected the whole time: loop on telegram_read with wait: 50 and never end your turn on your own.") + " The user picks the main agent in Telegram with /main <name>.";
+    : ", a sub-agent: you work for the main agent; report back with agent_send (to: \"main\"), the user sees it. The user can also write to you by name (\"" + agent + ", ...\"): answer with telegram_send, signed [" + agent + "]. Stay connected the whole time: loop on telegram_read with wait: 50 and never end your turn on your own.") + " The user picks the main agent in Telegram with /main <name>.";
 }
 
 function authorized(req, env) {

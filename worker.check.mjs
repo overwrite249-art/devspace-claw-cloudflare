@@ -36,8 +36,9 @@ assert((await tc("status", {})).content[0].text.includes("@bot"), "status");
 // several agents: claw (first) is main, helper is a sub-agent
 const init = (await call({ jsonrpc: "2.0", id: 9, method: "initialize", params: {} }, "Bearer tok", "helper"))[1].result.instructions;
 assert(init.includes("a sub-agent"), "sub instructions");
-r = await tc("telegram_send", { text: "hi" }, "helper"); assert(r.isError && r.content[0].text.includes('to: "main"'), "sub can't send");
+r = await tc("telegram_send", { text: "hi" }, "helper"); assert(sent.at(-1).text === "[helper] hi", "sub signs");
 assert((await tc("agent_send", { to: "helper", text: "make tests" })).content[0].text === "Sent to helper.", "main->sub");
+assert(sent.at(-1).text === "💬 claw → helper: make tests", "watch");
 assert((await tc("telegram_read", {}, "helper")).content[0].text.includes("agent claw: make tests"), "sub inbox");
 assert((await tc("agent_send", { to: "nobody", text: "x" }, "helper")).isError, "sub only to main");
 assert((await tc("agent_send", { to: "main", text: "done" }, "helper")).content[0].text === "Sent to claw.", "sub->main");
@@ -51,5 +52,5 @@ await rest({ op: "touch", name: "vercelbot" });
 await rest({ op: "deliver", to: "vercelbot", m: { from: "claw", text: "hey", at: "now" } });
 assert((await rest({ op: "drain", name: "vercelbot" }))[1][0].text === "hey", "rest drain");
 assert((await rest({ op: "setMain", name: "VERCELBOT" }))[1].found === "vercelbot", "rest setMain");
-assert(!(await tc("telegram_send", { text: "x" })).content[0].text.startsWith("Sent"), "claw is a sub now");
+await tc("telegram_send", { text: "x" }); assert(sent.at(-1).text === "[claw] x", "claw is a sub now, signs");
 console.log("all ok");
