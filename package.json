@@ -1,0 +1,10 @@
+{
+  "name": "devspace-claw-cloudflare",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "node worker.check.mjs"
+  }
+}

@@ -1,0 +1,13 @@
+name = "devspace-claw-cf"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+TELEGRAM_ALLOWED_USERS = ""   # comma-separated Telegram user ids
+
+[[kv_namespaces]]
+binding = "KV"
+id = "<your KV namespace id>"
+
+# Secrets (wrangler secret put): TELEGRAM_BOT_TOKEN, MCP_AUTH_TOKEN
