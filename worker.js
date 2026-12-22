@@ -198,6 +198,9 @@ async function readTelegram(env, args) {
     await env.KV.put("last", JSON.stringify({ chat: m.chat, id: m.id }));
   }
   await env.KV.put("recent", JSON.stringify(recent.slice(-50)));
+  // Show "typing…" right away: the agent is about to work on what it just read.
+  const lastMsg = recent[recent.length - 1];
+  if (out.length && lastMsg) await typing(env, lastMsg.chat);
   return out.length ? out.join("\n") : "No new Telegram messages.";
 }
 
@@ -205,6 +208,17 @@ async function defaultChat(env, chat) {
   if (chat) return chat;
   const last = await kvJson(env, "last", null);
   return (last && last.chat) || allowed(env)[0];
+}
+
+async function typing(env, chat) {
+  if (chat) await tg(env, "sendChatAction", { chat_id: chat, action: "typing" }).catch(() => {});
+}
+
+/** Never let the server's own secrets reach Telegram, whatever the agent writes. */
+function redact(env, s) {
+  let out = String(s);
+  for (const v of [env.MCP_AUTH_TOKEN, env.TELEGRAM_BOT_TOKEN]) if (v && v.length >= 6) out = out.split(v).join("[redacted]");
+  return out;
 }
 
 function chunks(s, n = 4000) { const out = []; for (let i = 0; i < s.length; i += n) out.push(s.slice(i, i + n)); return out.length ? out : [""]; }
@@ -268,7 +282,7 @@ async function callTool(env, name, args, agent = DEFAULT_AGENT) {
       if (!targets.length) return text("No agent \"" + to + "\". agents_list shows who has connected.", true);
       for (const t of targets) await deliver(env, t, { from: agent, text: body, at: new Date().toISOString() });
       const owner = allowed(env)[0];
-      if (owner && (await watching(env))) await tg(env, "sendMessage", { chat_id: owner, text: "💬 " + agent + " → " + targets.join(", ") + ": " + (body.length > 1500 ? body.slice(0, 1499) + "…" : body) }).catch(() => {});
+      if (owner && (await watching(env))) await tg(env, "sendMessage", { chat_id: owner, text: redact(env, "💬 " + agent + " → " + targets.join(", ") + ": " + (body.length > 1500 ? body.slice(0, 1499) + "…" : body)) }).catch(() => {});
       return text("Sent to " + targets.join(", ") + ".");
     }
     case "agents_list": {
@@ -278,7 +292,7 @@ async function callTool(env, name, args, agent = DEFAULT_AGENT) {
     case "telegram_send": {
       const chat = await defaultChat(env, args.chat_id);
       if (!chat) return text("No chat yet: the user hasn't written, and TELEGRAM_ALLOWED_USERS is empty.", true);
-      const parts = chunks((main ? "" : "[" + agent + "] ") + String(args.text));
+      const parts = chunks(redact(env, (main ? "" : "[" + agent + "] ") + String(args.text)));
       for (let i = 0; i < parts.length; i++) {
         await tg(env, "sendMessage", { chat_id: chat, text: parts[i], ...(i === 0 && args.reply_to ? { reply_parameters: { message_id: args.reply_to, allow_sending_without_reply: true } } : {}) });
       }

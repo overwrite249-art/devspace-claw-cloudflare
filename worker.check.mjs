@@ -6,10 +6,12 @@ const hub = new AgentHub({ storage: { async get(k) { return hs.get(k); }, async 
 const HUB = { idFromName: () => "team", get: () => ({ fetch: (u, init) => hub.fetch(new Request(u, init)) }) };
 const env = { KV, HUB, TELEGRAM_BOT_TOKEN: "x", MCP_AUTH_TOKEN: "tok", TELEGRAM_ALLOWED_USERS: "42" };
 const sent = [];
+const calls = [];
 globalThis.fetch = async (url, init) => {
   const method = url.split("/").pop(); const body = JSON.parse(init.body);
   let result = true;
   if (method === "getUpdates") result = body.offset ? [] : [{ update_id: 5, message: { message_id: 9, date: 1, chat: { id: 42 }, from: { id: 42, username: "u" }, text: "hi" } }, { update_id: 6, message: { message_id: 10, date: 1, chat: { id: 7 }, from: { id: 7 }, text: "spam" } }];
+  calls.push(method);
   if (method === "sendMessage") sent.push(body);
   if (method === "getMe") result = { username: "bot" };
   if (method === "getWebhookInfo") result = { url: "" };
@@ -24,9 +26,13 @@ assert((await call({ jsonrpc: "2.0", id: 2, method: "tools/list" }))[1].result.t
 const tc = async (name, args, agent = "") => (await call({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: args } }, "Bearer tok", agent))[1].result;
 let r = await tc("telegram_read", {}); assert(r.content[0].text.includes("msg 9): hi") && !r.content[0].text.includes("spam"), "read: " + r.content[0].text);
 assert(sent.some((s) => s.chat_id === 7 && s.text.includes("user id is 7")), "stranger told");
+assert(calls.includes("sendChatAction"), "typing after a read with messages");
 assert((await tc("telegram_read", {})).content[0].text === "No new Telegram messages.", "offset");
 assert((await tc("telegram_read", { recent: 5 })).content[0].text.includes("hi"), "recent");
 r = await tc("telegram_send", { text: "yo", reply_to: 9 }); assert(r.content[0].text === "Sent to chat 42.", "send");
+env.TELEGRAM_BOT_TOKEN = "123:secretvalue";
+await tc("telegram_send", { text: "token is 123:secretvalue ok" }); assert(sent.at(-1).text === "token is [redacted] ok", "redact: " + sent.at(-1).text);
+env.TELEGRAM_BOT_TOKEN = "x";
 r = await tc("memory_save", { text: "likes dark themes", tags: ["pref"], pinned: true }); const id = r.content[0].text.split(" ")[1];
 await tc("memory_save", { text: "other note" });
 r = await tc("memory_read", {}); assert(r.content[0].text.startsWith("[" + id + "] 📌 #pref"), "pinned first: " + r.content[0].text);
